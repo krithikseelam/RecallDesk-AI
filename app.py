@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from datetime import datetime, timezone
 
-from flask import Flask, render_template, request, jsonify
+from flask import Flask, render_template, request, jsonify, g
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,13 +21,26 @@ hindsight_client = None
 groq_client = None
 
 def get_hindsight():
-    global hindsight_client
     if not HINDSIGHT_API_KEY:
         return None
-    if hindsight_client is None:
+
+    if not hasattr(g, "hindsight_client"):
         from hindsight_client import Hindsight
-        hindsight_client = Hindsight(base_url=HINDSIGHT_BASE_URL, api_key=HINDSIGHT_API_KEY)
-    return hindsight_client
+
+        g.hindsight_client = Hindsight(
+            base_url=HINDSIGHT_BASE_URL,
+            api_key=HINDSIGHT_API_KEY,
+            timeout=60.0
+        )
+
+    return g.hindsight_client
+
+@app.teardown_appcontext
+def close_hindsight(error=None):
+    client = g.pop("hindsight_client", None)
+
+    if client is not None:
+        client.close()
 
 def get_groq():
     global groq_client
@@ -71,6 +84,7 @@ def save_local_memory(customer, text):
 
 def ensure_bank(client, customer):
     bank_id = bank_id_for(customer)
+
     try:
         client.create_bank(
             bank_id=bank_id,
@@ -80,11 +94,18 @@ def ensure_bank(client, customer):
                 "environment, preferences, attempted troubleshooting and outcomes. "
                 "Use memories only to help support this same customer."
             ),
-            disposition={"skepticism": 3, "literalism": 3, "empathy": 4}
+            disposition={
+                "skepticism": 3,
+                "literalism": 3,
+                "empathy": 4
+            }
         )
-    except Exception:
-        # The bank may already exist. A later retain/recall call will surface real errors.
-        pass
+    except Exception as exc:
+        # Don't silently hide genuine bank errors.
+        # Existing-bank conflicts can be handled separately if confirmed.
+        if "409" not in str(exc) and "already exists" not in str(exc).lower():
+            raise
+
     return bank_id
 
 def get_recalled_context(customer, message):
